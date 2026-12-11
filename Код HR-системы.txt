@@ -1,0 +1,508 @@
+Листинг А.1 – Файл настроек application.properties
+spring.application.name=hr-system
+
+# Подключение к PostgreSQL
+spring.datasource.url=jdbc:postgresql://localhost:5432/hr_system
+spring.datasource.username=hr_app
+spring.datasource.password=********
+
+# Hibernate: таблицы создаются и дополняются по классам сущностей
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.show-sql=true
+spring.jpa.properties.hibernate.format_sql=true
+spring.jpa.open-in-view=false
+Листинг А.2 – Сущность Employee (entity/Employee.java)
+/**
+ * Сотрудник: главная сущность системы.
+ * Связана с отделом и должностью отношением «многие к одному»:
+ * в одном отделе работает много сотрудников, но у каждого сотрудника отдел один.
+ */
+@Entity
+@Table(name = "employees")
+public class Employee {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @NotBlank(message = "Фамилия обязательна")
+    @Size(max = 50, message = "Фамилия не длиннее 50 символов")
+    @Column(name = "last_name", nullable = false, length = 50)
+    private String lastName;
+
+    @NotBlank(message = "Имя обязательно")
+    @Size(max = 50, message = "Имя не длиннее 50 символов")
+    @Column(name = "first_name", nullable = false, length = 50)
+    private String firstName;
+
+    // Отчества может не быть, поэтому @NotBlank здесь нет
+    @Size(max = 50, message = "Отчество не длиннее 50 символов")
+    @Column(name = "middle_name", length = 50)
+    private String middleName;
+
+    @NotNull(message = "Дата рождения обязательна")
+    @Past(message = "Дата рождения должна быть в прошлом")
+    @Column(name = "birth_date", nullable = false)
+    private LocalDate birthDate;
+
+    @NotBlank(message = "Email обязателен")
+    @Email(message = "Некорректный формат email")
+    @Column(nullable = false, unique = true, length = 100)
+    private String email;
+
+    @Size(max = 20, message = "Телефон не длиннее 20 символов")
+    @Column(length = 20)
+    private String phone;
+
+    @NotNull(message = "Дата приёма обязательна")
+    @Column(name = "hire_date", nullable = false)
+    private LocalDate hireDate;
+
+    // BigDecimal, а не double: деньги нельзя хранить в числах с плавающей точкой
+    @NotNull(message = "Оклад обязателен")
+    @DecimalMin(value = "0.0", message = "Оклад не может быть отрицательным")
+    @Column(nullable = false, precision = 12, scale = 2)
+    private BigDecimal salary;
+
+    // EnumType.STRING хранит в БД слово ("ACTIVE"), а не номер значения.
+    // Так данные читаются глазами и не ломаются, если порядок значений в enum изменится.
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 20)
+    private EmployeeStatus status = EmployeeStatus.ACTIVE;
+
+    // LAZY: отдел подгружается из БД только когда к нему обратились, а не при каждой загрузке
+    // сотрудника.
+    // @JoinColumn: в таблице employees появится столбец department_id (внешний ключ на
+    // departments).
+    @NotNull(message = "Отдел обязателен")
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "department_id", nullable = false)
+    private Department department;
+
+    @NotNull(message = "Должность обязательна")
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "position_id", nullable = false)
+    private Position position;
+
+    public Employee() {
+    }
+
+    // методы доступа к полям (геттеры и сеттеры) опущены
+}
+Листинг А.3 – Настройки безопасности (config/SecurityConfig.java)
+/**
+ * Настройки безопасности: кому какие адреса доступны.
+ */
+@Configuration
+@EnableMethodSecurity // включает аннотации @PreAuthorize на методах и классах
+public class SecurityConfig {
+
+    /**
+     * Политика безопасности контента (CSP): браузер выполняет сценарии и подключает стили
+     * только с нашего сервера. Даже если злоумышленник сумеет вставить в страницу тег script
+     * или обработчик onclick, браузер его не выполнит. Поэтому в шаблонах нет встроенных
+     * сценариев и атрибутов style: всё вынесено в файлы static/js и static/css.
+     * data: в img-src нужен для значков, которые Bootstrap встраивает в CSS.
+     */
+    private static final String CSP = "default-src 'self'; script-src 'self'; style-src 'self';
+            "
+            + "img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; "
+            + "form-action 'self'; frame-ancestors 'none'";
+
+    private final LoginAttemptService loginAttempts;
+
+    public SecurityConfig(LoginAttemptService loginAttempts) {
+        this.loginAttempts = loginAttempts;
+    }
+
+    // Правила доступа. Spring проверяет каждый запрос по ним ещё до контроллера.
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+                .authorizeHttpRequests(auth -> auth
+                        // Эти страницы открыты всем, в том числе неавторизованным
+                        .requestMatchers("/login", "/register", "/error").permitAll()
+                        .requestMatchers(PathRequest.toStaticResources().atCommonLocations())
+                                .permitAll()
+                        // Раздел администратора: только роль ADMIN (иначе страница ошибки 403)
+                        .requestMatchers("/admin/**").hasRole("ADMIN")
+                        // Добавление, изменение и удаление сотрудников: только HR и
+                        // администратор
+                        .requestMatchers("/employees/new", "/employees/*/edit").hasAnyRole("HR",
+                                "ADMIN")
+                        .requestMatchers(HttpMethod.POST, "/employees", "/employees/**")
+                                .hasAnyRole("HR", "ADMIN")
+                        // Статистика: только HR и администратор (страница и REST-данные для
+                        // графика)
+                        .requestMatchers("/stats", "/api/stats/**").hasAnyRole("HR", "ADMIN")
+                        // Согласование заявок на отпуск: руководитель, HR и администратор
+                        // (что именно можно согласовать, дополнительно проверяет LeaveService)
+                        .requestMatchers("/leaves/review", "/leaves/*/decision")
+                                .hasAnyRole("MANAGER", "HR", "ADMIN")
+                        // Всё остальное только после входа
+                        .anyRequest().authenticated())
+                .formLogin(form -> form
+                        .loginPage("/login")
+                        // Успешный вход сбрасывает счётчик ошибок и ведёт на главную
+                        .successHandler((request, response, authentication) -> {
+                            loginAttempts.loginSucceeded(authentication.getName());
+                            response.sendRedirect(request.getContextPath() + "/");
+                        })
+                        // Неудачный вход учитывается; после лимита попыток показываем сообщение
+                        // о блокировке
+                        .failureHandler((request, response, exception) -> {
+                            String username = request.getParameter("username");
+                            loginAttempts.loginFailed(username);
+                            String target = loginAttempts.isBlocked(username) ? "/login?locked"
+                                    : "/login?error";
+                            response.sendRedirect(request.getContextPath() + target);
+                        })
+                        .permitAll())
+                .logout(logout -> logout
+                        .logoutSuccessUrl("/login?logout")
+                        .permitAll())
+                .headers(headers -> headers
+                        .contentSecurityPolicy(csp -> csp.policyDirectives(CSP)));
+        // Защита от CSRF (подделки запросов) включена по умолчанию:
+        // формы Thymeleaf с th:action получают скрытый токен автоматически.
+        return http.build();
+    }
+
+    // BCrypt: медленный алгоритм хеширования с «солью» для паролей.
+    // Одинаковые пароли дают разные хеши, а восстановить пароль из хеша практически нельзя.
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    /**
+     * Cookie сессии получает атрибут SameSite=Strict: браузер не отправит её с запросом,
+     * начатым на чужом сайте. Это вторая линия защиты от CSRF вместе с токеном.
+     * Атрибуты HttpOnly (недоступна из JavaScript) и Secure (только по HTTPS) Tomcat ставит
+     * сам;
+     * Secure появляется, когда приложение работает по HTTPS.
+     */
+    @Bean
+    public CookieSameSiteSupplier sessionCookieSameSite() {
+        return CookieSameSiteSupplier.ofStrict().whenHasName("JSESSIONID");
+    }
+}
+Листинг А.4 – Защита от перебора паролей (security/LoginAttemptService.java)
+/**
+ * Защита от перебора паролей.
+ * Считает неудачные попытки входа для каждого логина. После {@code maxAttempts} ошибок подряд
+ * вход под этим логином блокируется на {@code blockMinutes} минут, даже с верным паролем.
+ * Успешный вход сбрасывает счётчик.
+ *
+ * <p>Счётчик ведётся и для несуществующих логинов, поэтому по сообщению о блокировке
+ * нельзя понять, есть такой пользователь в системе или нет.
+ * Данные хранятся в памяти и сбрасываются при перезапуске приложения.
+ */
+@Service
+public class LoginAttemptService {
+
+    /** Сведения о попытках входа под одним логином. */
+    private static final class Attempts {
+        int failures;
+        Instant blockedUntil;
+    }
+
+    private final Map<String, Attempts> attempts = new ConcurrentHashMap<>();
+    private final int maxAttempts;
+    private final Duration blockDuration;
+
+    public LoginAttemptService(@Value("${app.login.max-attempts:5}") int maxAttempts,
+                               @Value("${app.login.block-minutes:5}") long blockMinutes) {
+        this.maxAttempts = maxAttempts;
+        this.blockDuration = Duration.ofMinutes(blockMinutes);
+    }
+
+    /**
+     * Заблокирован ли сейчас вход под этим логином.
+     * @param username логин из формы входа
+     * @return true, если лимит попыток исчерпан и время блокировки ещё не прошло
+     */
+    public boolean isBlocked(String username) {
+        Attempts a = attempts.get(key(username));
+        if (a == null || a.blockedUntil == null) {
+            return false;
+        }
+        if (Instant.now().isAfter(a.blockedUntil)) {
+            attempts.remove(key(username)); // блокировка истекла, начинаем счёт заново
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Учитывает неудачную попытку входа. Пока логин заблокирован, попытки не считаются,
+     * чтобы блокировка не продлевалась бесконечно.
+     * @param username логин из формы входа
+     */
+    public void loginFailed(String username) {
+        if (isBlocked(username)) {
+            return;
+        }
+        Attempts a = attempts.computeIfAbsent(key(username), k -> new Attempts());
+        synchronized (a) {
+            a.failures++;
+            if (a.failures >= maxAttempts) {
+                a.blockedUntil = Instant.now().plus(blockDuration);
+            }
+        }
+    }
+
+    /**
+     * Сбрасывает счётчик после успешного входа.
+     * @param username логин вошедшего пользователя
+     */
+    public void loginSucceeded(String username) {
+        attempts.remove(key(username));
+    }
+
+    /** На сколько минут блокируется вход, для текста сообщения. */
+    public long getBlockMinutes() {
+        return blockDuration.toMinutes();
+    }
+
+    // Логины сравниваются без учёта регистра и пробелов по краям,
+    // чтобы блокировку нельзя было обойти, написав «Admin» вместо «admin».
+    private String key(String username) {
+        return username == null ? "" : username.trim().toLowerCase(Locale.ROOT);
+    }
+}
+Листинг А.5 – Поиск, фильтрация и сортировка (service/EmployeeService.java)
+    // readOnly = true: метод только читает данные, это подсказка БД для оптимизации
+    /**
+     * Поиск, фильтрация и сортировка. Условия собираются динамически: если поле поиска пустое,
+     * соответствующее условие просто не добавляется. Сортировка выбирается только из белого
+     * списка
+     * (EmployeeFilter.SORT_FIELDS), а текст поиска уходит в запрос параметром, а не вклеивается
+     * в SQL.
+     */
+    @Transactional(readOnly = true)
+    public List<Employee> search(EmployeeFilter f) {
+        Specification<Employee> spec = (root, query, cb) -> {
+            // join fetch: сразу грузим отдел и должность (кроме служебного запроса count)
+            if (query.getResultType() != Long.class && query.getResultType() != long.class) {
+                root.fetch("department");
+                root.fetch("position");
+            }
+            List<Predicate> conditions = new ArrayList<>();
+            if (!f.getQuery().isEmpty()) {
+                // каждое слово должно встретиться в ФИО или email: «иванова мария» найдёт
+                // Иванову Марию
+                for (String word : f.getQuery().toLowerCase().split("\\s+")) {
+                    String like = "%" + word.replace("\\", "\\\\").replace("%", "\\%")
+                            .replace("_", "\\_") + "%";
+                    conditions.add(cb.or(
+                            cb.like(cb.lower(root.get("lastName")), like, '\\'),
+                            cb.like(cb.lower(root.get("firstName")), like, '\\'),
+                            cb.like(cb.lower(cb.coalesce(root.<String>get("middleName"), "")),
+                                    like, '\\'),
+                            cb.like(cb.lower(root.get("email")), like, '\\')));
+                }
+            }
+            if (f.getDepartmentId() != null) {
+                conditions.add(cb.equal(root.get("department").get("id"), f.getDepartmentId()));
+            }
+            if (f.getStatus() != null) {
+                conditions.add(cb.equal(root.get("status"), f.getStatus()));
+            }
+            return cb.and(conditions.toArray(new Predicate[0]));
+        };
+        Sort sort = Sort.by(f.isAsc() ? Sort.Direction.ASC : Sort.Direction.DESC, f
+                .getSortField());
+        if (!"lastName".equals(f.getSortField())) {
+            sort = sort.and(Sort.by("lastName", "firstName")); // при равных значениях порядок
+                    по ФИО
+        }
+        return employeeRepository.findAll(spec, sort);
+    }
+Листинг А.6 – Регистрация учётной записи (service/UserService.java)
+    /**
+     * Регистрирует учётную запись. Зарегистрироваться может только человек из кадрового списка:
+     * по рабочему email находим сотрудника и сразу привязываем аккаунт к нему. Так посторонний
+     * не получит доступ к списку сотрудников, а админу не нужно привязывать каждого вручную.
+     * Роль всегда EMPLOYEE: повысить права может только администратор.
+     * Причины отказа намеренно не различаются (нет такого email, уволен, аккаунт уже есть):
+     * иначе по ответам можно было бы выяснять, кто работает в компании.
+     */
+    @Transactional
+    public AppUser register(RegistrationForm form) {
+        BusinessException denied = new BusinessException(
+                "Регистрация по этому email недоступна. Обратитесь в отдел кадров");
+        Employee employee = employeeRepository.findByEmail(form.getEmail().trim().toLowerCase())
+                .orElseThrow(() -> denied);
+        if (employee.getStatus() == EmployeeStatus.DISMISSED
+                || userRepository.findByEmployee_Id(employee.getId()).isPresent()) {
+            throw denied;
+        }
+        AppUser user = new AppUser();
+        user.setUsername(form.getUsername());
+        user.setPasswordHash(passwordEncoder.encode(form.getPassword()));
+        user.setRole(Role.EMPLOYEE);
+        user.setEmployee(employee);
+        return userRepository.save(user);
+    }
+Листинг А.7 – Решение по заявке и синхронизация статусов (service/LeaveService.java)
+    /** Одобрить или отклонить заявку. */
+    @Transactional
+    public void decide(String username, Long id, boolean approve, String comment) {
+        AppUser reviewer = currentUser(username);
+        LeaveRequest request = getRequest(id);
+        if (!canReview(reviewer, request)) {
+            throw new AccessDeniedException("Эту заявку вы согласовывать не можете");
+        }
+        if (request.getStatus() != LeaveStatus.PENDING) {
+            throw new BusinessException("Заявка уже обработана");
+        }
+        String note = blankToNull(comment);
+        if (!approve && note == null) {
+            throw new BusinessException("При отказе укажите причину");
+        }
+        if (note != null && note.length() > 200) {
+            throw new BusinessException("Комментарий не длиннее 200 символов");
+        }
+        request.setStatus(approve ? LeaveStatus.APPROVED : LeaveStatus.REJECTED);
+        request.setDecidedAt(LocalDateTime.now());
+        request.setDecidedBy(username);
+        request.setDecisionComment(note);
+        if (approve) {
+            syncStatuses(); // если отпуск начинается сегодня, статус сотрудника меняется сразу
+        }
+    }
+
+    /**
+     * Согласует ли reviewer эту заявку. Правила:
+     * 1) свою заявку согласовывать нельзя никому;
+     * 2) HR и администратор согласуют заявки любых сотрудников;
+     * 3) руководитель отдела согласует заявки только сотрудников своего отдела.
+     */
+    private boolean canReview(AppUser reviewer, LeaveRequest request) {
+        Employee own = reviewer.getEmployee();
+        if (own != null && own.getId().equals(request.getEmployee().getId())) {
+            return false;
+        }
+        Role role = reviewer.getRole();
+        if (role == Role.ADMIN || role == Role.HR) {
+            return true;
+        }
+        return role == Role.MANAGER && own != null
+                && own.getDepartment().getId().equals(request.getEmployee().getDepartment()
+                        .getId());
+    }
+
+    /**
+     * Приводит статус сотрудников в соответствие с одобренными отпусками. Вызывается при
+     * запуске,
+     * каждую ночь и сразу после одобрения заявки:
+     * отпуск начался: Работает -> В отпуске; отпуск закончился: В отпуске -> Работает.
+     * Флаг inProgress нужен, чтобы вернуть в «Работает» только тех, кого мы сами перевели в
+     * отпуск
+     * (если HR вручную поставил «В отпуске» без заявки, мы этот статус не трогаем).
+     */
+    @Transactional
+    public void syncStatuses() {
+        LocalDate today = LocalDate.now();
+        for (LeaveRequest l : leaveRepository.findToStart(LeaveStatus.APPROVED, today)) {
+            Employee e = l.getEmployee();
+            if (e.getStatus() == EmployeeStatus.ACTIVE) {
+                e.setStatus(EmployeeStatus.ON_LEAVE);
+                l.setInProgress(true);
+            }
+        }
+        for (LeaveRequest l : leaveRepository.findFinished(LeaveStatus.APPROVED, today)) {
+            Employee e = l.getEmployee();
+            if (e.getStatus() == EmployeeStatus.ON_LEAVE) {
+                e.setStatus(EmployeeStatus.ACTIVE);
+            }
+            l.setInProgress(false);
+        }
+    }
+Листинг А.8 – Общий обработчик ошибок (exception/GlobalExceptionHandler.java)
+/**
+ * Единое место обработки ошибок, которые не поймали сами контроллеры.
+ * Пользователь видит аккуратную страницу, а не технический текст с трассировкой стека.
+ */
+@ControllerAdvice
+public class GlobalExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    // Неверные данные в адресе или запросе: /employees/abc/edit, не хватает параметра, роль
+    // «XYZ»
+    @ExceptionHandler({MethodArgumentTypeMismatchException.class,
+            MissingServletRequestParameterException.class,
+            HttpMessageNotReadableException.class})
+    public ModelAndView badRequest(Exception e) {
+        return page("error/400", HttpStatus.BAD_REQUEST,
+                "Запрос составлен неверно. Проверьте адрес или вернитесь на предыдущую страницу
+                        .");
+    }
+
+    // Адреса, которого нет в системе: /nope, /employees/1/abc
+    @ExceptionHandler({NoResourceFoundException.class, NoHandlerFoundException.class})
+    public ModelAndView notFound(Exception e) {
+        return page("error/404", HttpStatus.NOT_FOUND, null);
+    }
+
+    // Нарушение правила системы, которое контроллер не обработал сам. Сообщение написано для
+    // людей
+    @ExceptionHandler(BusinessException.class)
+    public ModelAndView business(BusinessException e) {
+        return page("error/400", HttpStatus.BAD_REQUEST, e.getMessage());
+    }
+
+    // Всё остальное: ошибка в программе или в базе данных. Подробности только в журнале
+    @ExceptionHandler(Exception.class)
+    public ModelAndView unexpected(Exception e, HttpServletRequest request) throws Exception {
+        // Ошибки доступа обрабатывает Spring Security (страница 403 или вход), их нельзя
+        // перехватывать
+        if (e instanceof AccessDeniedException || e instanceof AuthenticationException) {
+            throw e;
+        }
+        // Браузер сам закрыл соединение (закрыли вкладку, нажали «стоп»): отвечать некому, это
+        // не ошибка
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t.getClass().getSimpleName().equals("ClientAbortException")) {
+                log.debug("Клиент оборвал соединение: {}", request.getRequestURI());
+                return null;
+            }
+        }
+        log.error("Необработанная ошибка при запросе {} {}", request.getMethod(), request
+                .getRequestURI(), e);
+        return page("error/5xx", HttpStatus.INTERNAL_SERVER_ERROR, null);
+    }
+
+    private ModelAndView page(String view, HttpStatus status, String message) {
+        ModelAndView mav = new ModelAndView(view);
+        mav.setStatus(status);
+        mav.addObject("message", message);
+        return mav;
+    }
+}
+Листинг А.9 – REST-контроллер статистики (controller/StatsApiController.java)
+/**
+ * REST-интерфейс: возвращает не страницу, а данные в формате JSON.
+ * GET /api/stats/departments -> [{"department":"ИТ-отдел","employees":2,"avgTenureYears":3.1},
+ * ...]
+ * Страница статистики вызывает его из JavaScript и рисует график.
+ */
+@RestController
+@RequestMapping("/api/stats")
+@PreAuthorize("hasAnyRole('HR','ADMIN')")
+public class StatsApiController {
+
+    private final StatsService statsService;
+
+    public StatsApiController(StatsService statsService) {
+        this.statsService = statsService;
+    }
+
+    @GetMapping("/departments")
+    public List<DepartmentStat> departments() {
+        return statsService.byDepartment();
+    }
+}
+
